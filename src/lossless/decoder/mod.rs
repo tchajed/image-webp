@@ -581,6 +581,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                     .as_mut()
                     .ok_or(DecodingError::BitStreamError)?;
                 let color = color_cache.lookup((code - 280).into());
+                color_cache.insert(color);
                 data[index * 4..][..4].copy_from_slice(&color);
                 index += 1;
 
@@ -588,8 +589,9 @@ impl<R: BufRead> LosslessDecoder<R> {
                     if let Some((bits, code)) = tree[GREEN].peek_symbol(&self.bit_reader) {
                         if code >= 280 {
                             self.bit_reader.consume(bits)?;
-                            data[index * 4..][..4]
-                                .copy_from_slice(&color_cache.lookup((code - 280).into()));
+                            let color = color_cache.lookup((code - 280).into());
+                            color_cache.insert(color);
+                            data[index * 4..][..4].copy_from_slice(&color);
                             index += 1;
                         }
                     }
@@ -776,9 +778,11 @@ impl<R: BufRead> BitReader<R> {
 #[cfg(test)]
 mod test {
 
+    use std::collections::HashMap;
     use std::io::Cursor;
 
-    use super::BitReader;
+    use super::{BitReader, CODE_LENGTH_CODE_ORDER};
+    use crate::decoder::{DecodingError, WebPDecoder};
 
     #[test]
     fn bit_read_test() {
@@ -800,5 +804,264 @@ mod test {
         assert_eq!(bit_reader.read_bits::<u8>(3).unwrap(), 2); //010
         assert_eq!(bit_reader.read_bits::<u8>(5).unwrap(), 13); //01101
         assert!(bit_reader.read_bits::<u8>(4).is_err()); //error
+    }
+
+    struct Vp8lBitWriter {
+        bytes: Vec<u8>,
+        cur_byte: u8,
+        bit_pos: u8,
+    }
+
+    impl Vp8lBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur_byte: 0,
+                bit_pos: 0,
+            }
+        }
+
+        fn push_bit(&mut self, bit: u8) {
+            self.cur_byte |= (bit & 1) << self.bit_pos;
+            self.bit_pos += 1;
+            if self.bit_pos == 8 {
+                self.bytes.push(self.cur_byte);
+                self.cur_byte = 0;
+                self.bit_pos = 0;
+            }
+        }
+
+        fn write_lsb(&mut self, val: u32, nbits: u8) {
+            for i in 0..nbits {
+                self.push_bit(((val >> i) & 1) as u8);
+            }
+        }
+
+        fn write_msb(&mut self, code: u32, nbits: u8) {
+            for i in (0..nbits).rev() {
+                self.push_bit(((code >> i) & 1) as u8);
+            }
+        }
+
+        fn write_vp8l_header(&mut self, width: u32, height: u32, alpha_is_used: bool) {
+            self.write_lsb(0x2f, 8);
+            self.write_lsb(width - 1, 14);
+            self.write_lsb(height - 1, 14);
+            self.write_lsb(u32::from(alpha_is_used), 1);
+            self.write_lsb(0, 3);
+        }
+
+        fn write_stream_flags(&mut self, color_cache_bits: Option<u8>) {
+            self.write_lsb(0, 1); // no transforms
+            match color_cache_bits {
+                None => self.write_lsb(0, 1),
+                Some(bits) => {
+                    self.write_lsb(1, 1);
+                    self.write_lsb(u32::from(bits), 4);
+                }
+            }
+            self.write_lsb(0, 1); // no meta prefix codes
+        }
+
+        fn write_single_symbol_code(&mut self, symbol: u16) {
+            self.write_lsb(1, 1); // simple code
+            self.write_lsb(0, 1); // 1 symbol
+            if symbol < 2 {
+                self.write_lsb(0, 1);
+                self.write_lsb(u32::from(symbol), 1);
+            } else {
+                self.write_lsb(1, 1);
+                self.write_lsb(u32::from(symbol), 8);
+            }
+        }
+
+        fn write_normal_code(&mut self, lengths: &[(u16, u8)]) -> HashMap<u16, (u32, u8)> {
+            let max_sym = lengths.iter().map(|&(s, _)| s).max().unwrap();
+            let top = usize::from(max_sym) + 1;
+            let mut sym_len = vec![0u8; top];
+            for &(sym, len) in lengths {
+                sym_len[usize::from(sym)] = len;
+            }
+
+            self.write_lsb(0, 1); // normal code
+            self.write_lsb(15, 4); // num_code_lengths = 4 + 15 = 19
+            for &cl_sym in &CODE_LENGTH_CODE_ORDER {
+                // Flat 4-bit code over lengths 0..16 so each length L encodes as 4-bit MSB L.
+                self.write_lsb(if cl_sym < 16 { 4 } else { 0 }, 3);
+            }
+            self.write_lsb(1, 1); // use_max_symbol = 1
+            self.write_lsb(5, 3); // length_nbits = 2 + 2 * 5 = 12
+            self.write_lsb((top - 2) as u32, 12);
+            for &len in &sym_len {
+                self.write_msb(u32::from(len), 4);
+            }
+
+            canonical_codes(lengths)
+        }
+
+        fn finish_riff(mut self) -> Vec<u8> {
+            if self.bit_pos != 0 {
+                self.bytes.push(self.cur_byte);
+            }
+            let chunk_size = self.bytes.len() as u32;
+            let pad = chunk_size & 1;
+            let riff_size = 12 + chunk_size + pad;
+
+            let mut out = Vec::with_capacity((8 + riff_size) as usize);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&riff_size.to_le_bytes());
+            out.extend_from_slice(b"WEBP");
+            out.extend_from_slice(b"VP8L");
+            out.extend_from_slice(&chunk_size.to_le_bytes());
+            out.extend_from_slice(&self.bytes);
+            if pad != 0 {
+                out.push(0);
+            }
+            out
+        }
+    }
+
+    fn canonical_codes(lengths: &[(u16, u8)]) -> HashMap<u16, (u32, u8)> {
+        let mut used: Vec<(u8, u16)> = lengths
+            .iter()
+            .copied()
+            .filter(|&(_, len)| len > 0)
+            .map(|(sym, len)| (len, sym))
+            .collect();
+        used.sort_unstable();
+
+        let mut counts = [0u32; 16];
+        for &(len, _) in &used {
+            counts[usize::from(len)] += 1;
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..16 {
+            code = (code + counts[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+
+        let mut map = HashMap::new();
+        for (len, sym) in used {
+            map.insert(sym, (next_code[usize::from(len)], len));
+            next_code[usize::from(len)] += 1;
+        }
+        map
+    }
+
+    fn decode_webp(bytes: &[u8]) -> Result<Vec<u8>, DecodingError> {
+        let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+        let mut out = vec![0u8; decoder.output_buffer_size().unwrap()];
+        decoder.read_image(&mut out)?;
+        Ok(out)
+    }
+
+    fn color_cache_slot(r: u8, g: u8, b: u8, a: u8, cache_bits: u8) -> usize {
+        let argb = (u32::from(a) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+        (0x1e35_a7bd_u32.wrapping_mul(argb) >> (32 - cache_bits)) as usize
+    }
+
+    #[test]
+    fn color_cache_primary_hit_inserts_into_cache() {
+        // Looking up an unpopulated color-cache slot k > 0 yields [0, 0, 0, 0],
+        // which hashes to slot 0 and must overwrite slot 0.
+        let cache_bits = 2;
+        let g_slot0 = (1u8..=255)
+            .find(|&g| color_cache_slot(0x11, g, 0x33, 0xff, cache_bits) == 0)
+            .unwrap();
+        let g_slot2 = (1u8..=255)
+            .find(|&g| color_cache_slot(0x11, g, 0x33, 0xff, cache_bits) == 2)
+            .unwrap();
+        let cache_hit_0 = 280;
+        let cache_hit_1 = 281; // unpopulated -> [0, 0, 0, 0], which hashes to slot 0
+
+        // 1. Primary cache-hit path.
+        let mut bw = Vp8lBitWriter::new();
+        bw.write_vp8l_header(3, 1, true);
+        bw.write_stream_flags(Some(cache_bits));
+        let g_codes = bw.write_normal_code(&[
+            (u16::from(g_slot0), 2),
+            (u16::from(g_slot2), 2),
+            (cache_hit_0, 2),
+            (cache_hit_1, 2),
+        ]);
+        bw.write_single_symbol_code(0x11);
+        bw.write_single_symbol_code(0x33);
+        bw.write_single_symbol_code(0xff);
+        bw.write_single_symbol_code(0);
+        for sym in [u16::from(g_slot0), cache_hit_1, cache_hit_0] {
+            let (code, len) = g_codes[&sym];
+            bw.write_msb(code, len);
+        }
+        let webp = bw.finish_riff();
+        let expected = [0x11, g_slot0, 0x33, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(*webp::Decoder::new(&webp).decode().unwrap(), expected);
+        assert_eq!(decode_webp(&webp).unwrap(), expected);
+
+        // 2. dist == 1 LZ77 copy after an unpopulated slot hit relies on the hit having updated slot 0.
+        let mut bw_d1 = Vp8lBitWriter::new();
+        bw_d1.write_vp8l_header(5, 1, true);
+        bw_d1.write_stream_flags(Some(cache_bits));
+        let g_codes_d1 = bw_d1.write_normal_code(&[
+            (u16::from(g_slot0), 2),
+            (257, 2), // copy length 2
+            (cache_hit_0, 2),
+            (cache_hit_1, 2),
+        ]);
+        bw_d1.write_single_symbol_code(0x11);
+        bw_d1.write_single_symbol_code(0x33);
+        bw_d1.write_single_symbol_code(0xff);
+        bw_d1.write_single_symbol_code(1); // dist code 1 -> plane code 2 -> dist 1
+        for sym in [u16::from(g_slot0), cache_hit_1, 257, cache_hit_0] {
+            let (code, len) = g_codes_d1[&sym];
+            bw_d1.write_msb(code, len);
+        }
+        let webp_d1 = bw_d1.finish_riff();
+        let expected_d1 = [
+            0x11, g_slot0, 0x33, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(*webp::Decoder::new(&webp_d1).decode().unwrap(), expected_d1);
+        assert_eq!(decode_webp(&webp_d1).unwrap(), expected_d1);
+    }
+
+    #[test]
+    fn color_cache_peek_hit_inserts_into_cache() {
+        // Unrolled consecutive peek_symbol cache-hit path:
+        // pixel 0 fills slot 0, pixel 1 hits slot 0 (primary), pixel 2 hits unpopulated slot 1
+        // (via peek_symbol), and pixel 3 reads slot 0 (must now be [0, 0, 0, 0]).
+        let cache_bits = 2;
+        let g_slot0 = (1u8..=255)
+            .find(|&g| color_cache_slot(0x11, g, 0x33, 0xff, cache_bits) == 0)
+            .unwrap();
+        let g_slot2 = (1u8..=255)
+            .find(|&g| color_cache_slot(0x11, g, 0x33, 0xff, cache_bits) == 2)
+            .unwrap();
+        let cache_hit_0 = 280;
+        let cache_hit_1 = 281;
+
+        let mut bw = Vp8lBitWriter::new();
+        bw.write_vp8l_header(4, 1, true);
+        bw.write_stream_flags(Some(cache_bits));
+        let g_codes = bw.write_normal_code(&[
+            (u16::from(g_slot0), 2),
+            (u16::from(g_slot2), 2),
+            (cache_hit_0, 2),
+            (cache_hit_1, 2),
+        ]);
+        bw.write_single_symbol_code(0x11);
+        bw.write_single_symbol_code(0x33);
+        bw.write_single_symbol_code(0xff);
+        bw.write_single_symbol_code(0);
+        for sym in [u16::from(g_slot0), cache_hit_0, cache_hit_1, cache_hit_0] {
+            let (code, len) = g_codes[&sym];
+            bw.write_msb(code, len);
+        }
+        bw.write_lsb(0, 16);
+        let webp = bw.finish_riff();
+        let expected = [
+            0x11, g_slot0, 0x33, 0xff, 0x11, g_slot0, 0x33, 0xff, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(*webp::Decoder::new(&webp).decode().unwrap(), expected);
+        assert_eq!(decode_webp(&webp).unwrap(), expected);
     }
 }
