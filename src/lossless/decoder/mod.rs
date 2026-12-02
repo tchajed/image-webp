@@ -5,6 +5,7 @@
 mod huffman;
 mod reverse_transform;
 
+use std::cmp::Ordering;
 use std::io::BufRead;
 use std::mem;
 
@@ -349,20 +350,26 @@ impl<R: BufRead> LosslessDecoder<R> {
             let num_symbols = self.bit_reader.read_bits::<u8>(1)? + 1;
 
             let is_first_8bits = self.bit_reader.read_bits::<u8>(1)?;
-            let zero_symbol = self.bit_reader.read_bits::<u16>(1 + 7 * is_first_8bits)?;
+            let first_symbol = self.bit_reader.read_bits::<u16>(1 + 7 * is_first_8bits)?;
 
-            if zero_symbol >= alphabet_size {
+            if first_symbol >= alphabet_size {
                 return Err(DecodingError::BitStreamError);
             }
 
             if num_symbols == 1 {
-                Ok(HuffmanTree::build_single_node(zero_symbol))
+                Ok(HuffmanTree::build_single_node(first_symbol))
             } else {
-                let one_symbol = self.bit_reader.read_bits::<u16>(8)?;
-                if one_symbol >= alphabet_size {
+                let second_symbol = self.bit_reader.read_bits::<u16>(8)?;
+                if second_symbol >= alphabet_size {
                     return Err(DecodingError::BitStreamError);
                 }
-                Ok(HuffmanTree::build_two_node(zero_symbol, one_symbol))
+                match first_symbol.cmp(&second_symbol) {
+                    Ordering::Equal => Ok(HuffmanTree::build_single_node(first_symbol)),
+                    Ordering::Less => Ok(HuffmanTree::build_two_node(first_symbol, second_symbol)),
+                    Ordering::Greater => {
+                        Ok(HuffmanTree::build_two_node(second_symbol, first_symbol))
+                    }
+                }
             }
         } else {
             let mut code_length_code_lengths = vec![0; CODE_LENGTH_CODES];
@@ -779,6 +786,7 @@ mod test {
     use std::io::Cursor;
 
     use super::BitReader;
+    use crate::decoder::{DecodingError, WebPDecoder};
 
     #[test]
     fn bit_read_test() {
@@ -800,5 +808,184 @@ mod test {
         assert_eq!(bit_reader.read_bits::<u8>(3).unwrap(), 2); //010
         assert_eq!(bit_reader.read_bits::<u8>(5).unwrap(), 13); //01101
         assert!(bit_reader.read_bits::<u8>(4).is_err()); //error
+    }
+
+    struct Vp8lBitWriter {
+        bytes: Vec<u8>,
+        cur_byte: u8,
+        bit_pos: u8,
+    }
+
+    impl Vp8lBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur_byte: 0,
+                bit_pos: 0,
+            }
+        }
+
+        fn push_bit(&mut self, bit: u8) {
+            self.cur_byte |= (bit & 1) << self.bit_pos;
+            self.bit_pos += 1;
+            if self.bit_pos == 8 {
+                self.bytes.push(self.cur_byte);
+                self.cur_byte = 0;
+                self.bit_pos = 0;
+            }
+        }
+
+        fn write_lsb(&mut self, val: u32, nbits: u8) {
+            for i in 0..nbits {
+                self.push_bit(((val >> i) & 1) as u8);
+            }
+        }
+
+        fn write_msb(&mut self, code: u32, nbits: u8) {
+            for i in (0..nbits).rev() {
+                self.push_bit(((code >> i) & 1) as u8);
+            }
+        }
+
+        fn write_vp8l_header(&mut self, width: u32, height: u32, alpha_is_used: bool) {
+            self.write_lsb(0x2f, 8);
+            self.write_lsb(width - 1, 14);
+            self.write_lsb(height - 1, 14);
+            self.write_lsb(u32::from(alpha_is_used), 1);
+            self.write_lsb(0, 3);
+        }
+
+        fn write_stream_flags(&mut self, color_cache_bits: Option<u8>) {
+            self.write_lsb(0, 1); // no transforms
+            match color_cache_bits {
+                None => self.write_lsb(0, 1),
+                Some(bits) => {
+                    self.write_lsb(1, 1);
+                    self.write_lsb(u32::from(bits), 4);
+                }
+            }
+            self.write_lsb(0, 1); // no meta prefix codes
+        }
+
+        fn write_single_symbol_code(&mut self, symbol: u16) {
+            self.write_lsb(1, 1); // simple code
+            self.write_lsb(0, 1); // 1 symbol
+            if symbol < 2 {
+                self.write_lsb(0, 1);
+                self.write_lsb(u32::from(symbol), 1);
+            } else {
+                self.write_lsb(1, 1);
+                self.write_lsb(u32::from(symbol), 8);
+            }
+        }
+
+        fn write_two_symbol_code(&mut self, first: u16, second: u16) {
+            self.write_lsb(1, 1); // simple code
+            self.write_lsb(1, 1); // 2 symbols
+            if first < 2 {
+                self.write_lsb(0, 1);
+                self.write_lsb(u32::from(first), 1);
+            } else {
+                self.write_lsb(1, 1);
+                self.write_lsb(u32::from(first), 8);
+            }
+            self.write_lsb(u32::from(second), 8);
+        }
+
+        fn finish_riff(mut self) -> Vec<u8> {
+            if self.bit_pos != 0 {
+                self.bytes.push(self.cur_byte);
+            }
+            let chunk_size = self.bytes.len() as u32;
+            let pad = chunk_size & 1;
+            let riff_size = 12 + chunk_size + pad;
+
+            let mut out = Vec::with_capacity((8 + riff_size) as usize);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&riff_size.to_le_bytes());
+            out.extend_from_slice(b"WEBP");
+            out.extend_from_slice(b"VP8L");
+            out.extend_from_slice(&chunk_size.to_le_bytes());
+            out.extend_from_slice(&self.bytes);
+            if pad != 0 {
+                out.push(0);
+            }
+            out
+        }
+    }
+
+    fn decode_webp(bytes: &[u8]) -> Result<Vec<u8>, DecodingError> {
+        let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+        let mut out = vec![0u8; decoder.output_buffer_size().unwrap()];
+        decoder.read_image(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn two_symbol_simple_huffman_canonical_order() {
+        // RFC 9649 §3.7.2.1.1: a 2-symbol simple code assigns code length 1 to both symbols,
+        // so canonical ordering maps bit 0 -> min(s0, s1) and bit 1 -> max(s0, s1).
+        let mut bw = Vp8lBitWriter::new();
+        bw.write_vp8l_header(2, 1, false);
+        bw.write_stream_flags(None);
+        bw.write_two_symbol_code(200, 50); // Green: bit 0 -> 50, bit 1 -> 200
+        bw.write_single_symbol_code(10); // Red = 10
+        bw.write_single_symbol_code(20); // Blue = 20
+        bw.write_single_symbol_code(255); // Alpha = 255
+        bw.write_single_symbol_code(0); // Dist = 0
+        bw.write_msb(0, 1); // Pixel 0 Green -> 50
+        bw.write_msb(1, 1); // Pixel 1 Green -> 200
+        let webp = bw.finish_riff();
+
+        let expected = [10, 50, 20, 10, 200, 20];
+        let reference = webp::Decoder::new(&webp).decode().unwrap();
+        assert_eq!(*reference, expected);
+        assert_eq!(decode_webp(&webp).unwrap(), expected);
+    }
+
+    #[test]
+    fn two_symbol_simple_huffman_duplicate_collapses_to_single() {
+        // RFC 9649 §3.7.2.1.1: when both symbols of a 2-symbol simple code are equal,
+        // only one symbol has code length 1, collapsing to a 0-bit single-symbol tree.
+
+        // 1. Exact bit budget (3 Red bits, 0 Green bits): fails with BitStreamError if Green consumes bits.
+        let mut bw_3x1 = Vp8lBitWriter::new();
+        bw_3x1.write_vp8l_header(3, 1, false);
+        bw_3x1.write_stream_flags(None);
+        bw_3x1.write_two_symbol_code(77, 77); // Green: duplicate 77 -> 0 bits/pixel
+        bw_3x1.write_two_symbol_code(10, 200); // Red: 0 -> 10, 1 -> 200
+        bw_3x1.write_single_symbol_code(99); // Blue = 99
+        bw_3x1.write_single_symbol_code(255); // Alpha = 255
+        bw_3x1.write_single_symbol_code(0); // Dist = 0
+        for red_bit in [1, 0, 1] {
+            bw_3x1.write_msb(red_bit, 1);
+        }
+        let webp_3x1 = bw_3x1.finish_riff();
+        let expected_3x1 = [200, 77, 99, 10, 77, 99, 200, 77, 99];
+        assert_eq!(
+            *webp::Decoder::new(&webp_3x1).decode().unwrap(),
+            expected_3x1
+        );
+        assert_eq!(decode_webp(&webp_3x1).unwrap(), expected_3x1);
+
+        // 2. Extra bits present: consuming 1 bit per Green symbol desynchronizes Red.
+        let mut bw_2x1 = Vp8lBitWriter::new();
+        bw_2x1.write_vp8l_header(2, 1, false);
+        bw_2x1.write_stream_flags(None);
+        bw_2x1.write_two_symbol_code(77, 77);
+        bw_2x1.write_two_symbol_code(10, 200);
+        bw_2x1.write_single_symbol_code(99);
+        bw_2x1.write_single_symbol_code(255);
+        bw_2x1.write_single_symbol_code(0);
+        for bit in [0, 1, 0, 0] {
+            bw_2x1.write_msb(bit, 1);
+        }
+        let webp_2x1 = bw_2x1.finish_riff();
+        let expected_2x1 = [10, 77, 99, 200, 77, 99];
+        assert_eq!(
+            *webp::Decoder::new(&webp_2x1).decode().unwrap(),
+            expected_2x1
+        );
+        assert_eq!(decode_webp(&webp_2x1).unwrap(), expected_2x1);
     }
 }
