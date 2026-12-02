@@ -626,6 +626,9 @@ impl<R: BufRead> LosslessDecoder<R> {
         let extra_bits: u8 = ((prefix_code - 2) >> 1).try_into().unwrap();
         let offset = (2 + (usize::from(prefix_code) & 1)) << extra_bits;
 
+        if bit_reader.nbits < extra_bits {
+            bit_reader.fill()?;
+        }
         let bits = bit_reader.peek(extra_bits) as usize;
         bit_reader.consume(extra_bits)?;
 
@@ -776,9 +779,11 @@ impl<R: BufRead> BitReader<R> {
 #[cfg(test)]
 mod test {
 
+    use std::collections::HashMap;
     use std::io::Cursor;
 
-    use super::BitReader;
+    use super::{BitReader, CODE_LENGTH_CODE_ORDER};
+    use crate::decoder::{DecodingError, WebPDecoder};
 
     #[test]
     fn bit_read_test() {
@@ -800,5 +805,225 @@ mod test {
         assert_eq!(bit_reader.read_bits::<u8>(3).unwrap(), 2); //010
         assert_eq!(bit_reader.read_bits::<u8>(5).unwrap(), 13); //01101
         assert!(bit_reader.read_bits::<u8>(4).is_err()); //error
+    }
+
+    struct Vp8lBitWriter {
+        bytes: Vec<u8>,
+        cur_byte: u8,
+        bit_pos: u8,
+        num_bits: usize,
+    }
+
+    impl Vp8lBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur_byte: 0,
+                bit_pos: 0,
+                num_bits: 0,
+            }
+        }
+
+        fn push_bit(&mut self, bit: u8) {
+            self.cur_byte |= (bit & 1) << self.bit_pos;
+            self.bit_pos += 1;
+            self.num_bits += 1;
+            if self.bit_pos == 8 {
+                self.bytes.push(self.cur_byte);
+                self.cur_byte = 0;
+                self.bit_pos = 0;
+            }
+        }
+
+        fn write_lsb(&mut self, val: u32, nbits: u8) {
+            for i in 0..nbits {
+                self.push_bit(((val >> i) & 1) as u8);
+            }
+        }
+
+        fn write_msb(&mut self, code: u32, nbits: u8) {
+            for i in (0..nbits).rev() {
+                self.push_bit(((code >> i) & 1) as u8);
+            }
+        }
+
+        fn write_vp8l_header(&mut self, width: u32, height: u32, alpha_is_used: bool) {
+            self.write_lsb(0x2f, 8);
+            self.write_lsb(width - 1, 14);
+            self.write_lsb(height - 1, 14);
+            self.write_lsb(u32::from(alpha_is_used), 1);
+            self.write_lsb(0, 3);
+        }
+
+        fn write_stream_flags(&mut self) {
+            self.write_lsb(0, 1); // no transforms
+            self.write_lsb(0, 1); // no color cache
+            self.write_lsb(0, 1); // no meta prefix codes
+        }
+
+        fn write_single_symbol_code(&mut self, symbol: u16) {
+            self.write_lsb(1, 1); // simple code
+            self.write_lsb(0, 1); // 1 symbol
+            if symbol < 2 {
+                self.write_lsb(0, 1);
+                self.write_lsb(u32::from(symbol), 1);
+            } else {
+                self.write_lsb(1, 1);
+                self.write_lsb(u32::from(symbol), 8);
+            }
+        }
+
+        fn write_normal_code(&mut self, lengths: &[(u16, u8)]) -> HashMap<u16, (u32, u8)> {
+            let max_sym = lengths.iter().map(|&(s, _)| s).max().unwrap();
+            let top = usize::from(max_sym) + 1;
+            let mut sym_len = vec![0u8; top];
+            for &(sym, len) in lengths {
+                sym_len[usize::from(sym)] = len;
+            }
+
+            self.write_lsb(0, 1); // normal code
+            self.write_lsb(15, 4); // num_code_lengths = 4 + 15 = 19
+            for &cl_sym in &CODE_LENGTH_CODE_ORDER {
+                // Flat 4-bit code over lengths 0..16 so each length L encodes as 4-bit MSB L.
+                self.write_lsb(if cl_sym < 16 { 4 } else { 0 }, 3);
+            }
+            self.write_lsb(1, 1); // use_max_symbol = 1
+            self.write_lsb(5, 3); // length_nbits = 2 + 2 * 5 = 12
+            self.write_lsb((top - 2) as u32, 12);
+            for &len in &sym_len {
+                self.write_msb(u32::from(len), 4);
+            }
+
+            canonical_codes(lengths)
+        }
+
+        fn finish_riff(mut self) -> Vec<u8> {
+            if self.bit_pos != 0 {
+                self.bytes.push(self.cur_byte);
+            }
+            let chunk_size = self.bytes.len() as u32;
+            let pad = chunk_size & 1;
+            let riff_size = 12 + chunk_size + pad;
+
+            let mut out = Vec::with_capacity((8 + riff_size) as usize);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&riff_size.to_le_bytes());
+            out.extend_from_slice(b"WEBP");
+            out.extend_from_slice(b"VP8L");
+            out.extend_from_slice(&chunk_size.to_le_bytes());
+            out.extend_from_slice(&self.bytes);
+            if pad != 0 {
+                out.push(0);
+            }
+            out
+        }
+    }
+
+    fn canonical_codes(lengths: &[(u16, u8)]) -> HashMap<u16, (u32, u8)> {
+        let mut used: Vec<(u8, u16)> = lengths
+            .iter()
+            .copied()
+            .filter(|&(_, len)| len > 0)
+            .map(|(sym, len)| (len, sym))
+            .collect();
+        used.sort_unstable();
+
+        let mut counts = [0u32; 16];
+        for &(len, _) in &used {
+            counts[usize::from(len)] += 1;
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..16 {
+            code = (code + counts[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+
+        let mut map = HashMap::new();
+        for (len, sym) in used {
+            map.insert(sym, (next_code[usize::from(len)], len));
+            next_code[usize::from(len)] += 1;
+        }
+        map
+    }
+
+    fn decode_webp(bytes: &[u8]) -> Result<Vec<u8>, DecodingError> {
+        let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+        let mut out = vec![0u8; decoder.output_buffer_size().unwrap()];
+        decoder.read_image(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn lz77_copy_distance_refills_bit_reader_beyond_56_bits() {
+        // A single LZ77 backward-reference step can consume up to 58 bits:
+        // 15-bit length symbol + 10 length extra bits + 15-bit dist symbol + 18 dist extra bits.
+        // Construct a valid 4096x65 image with a byte-aligned 57-bit LZ77 step (15+10+15+17).
+        let (width, height) = (4096usize, 65usize);
+        let total_pixels = width * height;
+        let mut bw = Vp8lBitWriter::new();
+        bw.write_vp8l_header(width as u32, height as u32, false);
+        bw.write_stream_flags();
+
+        // Complete Green tree: literal 10 has length 1; copy-length symbol 279 (10 extra bits) has length 15.
+        let mut green_lengths: Vec<(u16, u8)> =
+            (0..14u16).map(|i| (10 + i, (i + 1) as u8)).collect();
+        green_lengths.push((278, 15));
+        green_lengths.push((279, 15));
+        let g_codes = bw.write_normal_code(&green_lengths);
+
+        bw.write_single_symbol_code(33); // Red
+        bw.write_single_symbol_code(66); // Blue
+        bw.write_single_symbol_code(255); // Alpha
+
+        // Complete Dist tree: symbol 1 (dist 1) has length 1; symbol 36 (17 extra bits) has length 15.
+        let mut dist_lengths = vec![(1u16, 1u8)];
+        for (i, sym) in [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            .into_iter()
+            .enumerate()
+        {
+            dist_lengths.push((sym, (i + 2) as u8));
+        }
+        dist_lengths.push((35, 15));
+        dist_lengths.push((36, 15));
+        let d_codes = bw.write_normal_code(&dist_lengths);
+
+        let write_sym = |bw: &mut Vp8lBitWriter, map: &HashMap<u16, (u32, u8)>, sym: u16| {
+            let (code, len) = map[&sym];
+            bw.write_msb(code, len);
+        };
+
+        // Emit 1 + 64 * 4096 = 262,145 pixels, then pad 1-bit literals to a byte boundary
+        // so bit_reader.fill() starts the next iteration with nbits == 56.
+        write_sym(&mut bw, &g_codes, 10);
+        let mut pos = 1;
+        for _ in 0..64 {
+            write_sym(&mut bw, &g_codes, 279);
+            bw.write_lsb(1023, 10); // length = 4096
+            write_sym(&mut bw, &d_codes, 1); // dist = 1
+            pos += 4096;
+        }
+        while bw.num_bits & 7 != 0 {
+            write_sym(&mut bw, &g_codes, 10);
+            pos += 1;
+        }
+
+        // Single 57-bit LZ77 step: 15 (sym 279) + 10 + 15 (sym 36) + 17 = 57 > 56 bits.
+        write_sym(&mut bw, &g_codes, 279);
+        bw.write_lsb(0, 10); // length = 3073
+        write_sym(&mut bw, &d_codes, 36);
+        bw.write_lsb(0, 17); // plane code 262,145 -> linear dist 262,025 <= pos
+        pos += 3073;
+        while pos < total_pixels {
+            write_sym(&mut bw, &g_codes, 10);
+            pos += 1;
+        }
+
+        let webp = bw.finish_riff();
+        let reference = webp::Decoder::new(&webp).decode().unwrap();
+        let decoded = decode_webp(&webp).unwrap();
+        assert_eq!(decoded.len(), total_pixels * 3);
+        assert_eq!(decoded, *reference);
+        assert!(decoded.chunks_exact(3).all(|px| px == [33, 10, 66]));
     }
 }
